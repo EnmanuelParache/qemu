@@ -18,6 +18,9 @@
 #include "migration/vmstate.h"
 #include "trace.h"
 #include "hw/core/irq.h"
+#include "qemu/bswap.h"
+#include "qemu/bitops.h"
+#include "qemu/module.h"
 
 /*
  * Disable event command values. sent along with a DISEC CCC to disable certain
@@ -306,7 +309,7 @@ static const uint32_t dw_i3c_resets[DW_I3C_NR_REGS] = {
 };
 
 static const uint32_t dw_i3c_ro[DW_I3C_NR_REGS] = {
-    [R_DEVICE_CTRL]                 = 0x04fffe00,
+    [R_DEVICE_CTRL]                 = 0x0400fc00,
     [R_DEVICE_ADDR]                 = 0x7f807f80,
     [R_HW_CAPABILITY]               = 0xffffffff,
     [R_IBI_QUEUE_STATUS]            = 0xffffffff,
@@ -326,8 +329,8 @@ static const uint32_t dw_i3c_ro[DW_I3C_NR_REGS] = {
     [R_I3C_VER_TYPE]                = 0xffffffff,
     [R_DEVICE_ADDR_TABLE_POINTER]   = 0xffffffff,
     [R_DEV_CHAR_TABLE_POINTER]      = 0xffcbffff,
-    [R_SLV_PID_VALUE]               = 0xffff0fff,
-    [R_SLV_CHAR_CTRL]               = 0xffffffff,
+    [R_SLV_PID_VALUE]               = 0x00000000,
+    [R_SLV_CHAR_CTRL]               = 0x00000000,
     [A_VENDOR_SPECIFIC_REG_POINTER] = 0xffffffff,
     [R_SLV_MAX_LEN]                 = 0xffffffff,
     [R_MAX_READ_TURNAROUND]         = 0xffffffff,
@@ -345,6 +348,7 @@ static const uint32_t dw_i3c_ro[DW_I3C_NR_REGS] = {
 };
 
 static void dw_i3c_cmd_queue_execute(DWI3C *s);
+static void dw_i3c_tgt_reset(DWI3C *s);
 
 static inline bool dw_i3c_has_hdr_ts(DWI3C *s)
 {
@@ -934,6 +938,7 @@ static void dw_i3c_reset(DeviceState *dev)
     trace_dw_i3c_reset(s->cfg.id);
 
     memcpy(s->regs, dw_i3c_resets, sizeof(s->regs));
+    dw_i3c_tgt_reset(s);
     /*
      * The user config for these may differ from our resets array, set them
      * manually.
@@ -1182,6 +1187,426 @@ static void dw_i3c_push_rx(DWI3C *s, uint32_t val)
         dw_i3c_update_irq(s);
     }
 }
+
+/*
+ * Target mode.
+ *
+ * When software selects the target role (DEVICE_CTRL_EXTENDED.MODE == 1), the
+ * core answers as an I3CTarget on the bus that dw_i3c_attach_target_bus()
+ * gives it. The model covers what a Recovery Device image needs: static and
+ * dynamic addresses, private writes into the RX queue with a response entry,
+ * reads from a staged SLAVE_DATA_CMD, target interrupt requests, hot-join and
+ * the CCCs that change the interrupt enables.
+ */
+#define DW_I3C_TGT_TID_IBI 0x1
+#define DW_I3C_TGT_TID_RD_DATA 0x2
+#define DW_I3C_TGT_TID_MASTER_WR 0x8
+
+static inline bool dw_i3c_is_target_mode(DWI3C *s)
+{
+    return ARRAY_FIELD_EX32(s->regs, DEVICE_CTRL_EXTENDED, MODE) == 1;
+}
+
+static inline bool dw_i3c_tgt_active(DWI3C *s)
+{
+    return s->tgt_attached && dw_i3c_is_target_mode(s) &&
+           ARRAY_FIELD_EX32(s->regs, DEVICE_CTRL, I3C_EN);
+}
+
+/* Copies the identity and the addresses from the registers to the target. */
+static void dw_i3c_tgt_sync(DWI3C *s)
+{
+    I3CTarget *t;
+    uint32_t mipi = s->regs[R_SLV_MIPI_PID_VALUE];
+    uint64_t pid;
+
+    if (!s->tgt_attached) {
+        return;
+    }
+    t = I3C_TARGET(&s->tgt);
+
+    t->static_address =
+        ARRAY_FIELD_EX32(s->regs, DEVICE_ADDR, STATIC_ADDR_VALID) ?
+        ARRAY_FIELD_EX32(s->regs, DEVICE_ADDR, STATIC_ADDR) : 0;
+    t->address =
+        ARRAY_FIELD_EX32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR_VALID) ?
+        ARRAY_FIELD_EX32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR) : 0;
+    t->bcr = ARRAY_FIELD_EX32(s->regs, SLV_CHAR_CTRL, BCR);
+    t->dcr = ARRAY_FIELD_EX32(s->regs, SLV_CHAR_CTRL, DCR);
+
+    /* MIPI manufacturer ID, instance, part ID and the DCR in the low bits. */
+    pid = ((uint64_t)((mipi >> 1) & 0x7fff) << 33) |
+          ((uint64_t)(mipi & 1) << 32) |
+          ((uint64_t)ARRAY_FIELD_EX32(s->regs, SLV_PID_VALUE, SLV_PART_ID)
+           << 16) |
+          ((uint64_t)ARRAY_FIELD_EX32(s->regs, SLV_PID_VALUE, SLV_INST_ID)
+           << 12) |
+          ARRAY_FIELD_EX32(s->regs, SLV_PID_VALUE, SLV_PID_DCR);
+    /* core.c sends the least significant byte first, the wire wants the MSB. */
+    t->pid = bswap64(pid << 16);
+}
+
+/* Latches a dynamic address the controller assigned and tells software. */
+static void dw_i3c_tgt_check_address(DWI3C *s)
+{
+    I3CTarget *t = I3C_TARGET(&s->tgt);
+    bool valid = ARRAY_FIELD_EX32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR_VALID);
+    uint8_t cur = ARRAY_FIELD_EX32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR);
+
+    if (t->address && (!valid || cur != t->address)) {
+        ARRAY_FIELD_DP32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR, t->address);
+        ARRAY_FIELD_DP32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR_VALID, 1);
+        ARRAY_FIELD_DP32(s->regs, INTR_STATUS, DYN_ADDR_ASSGN, 1);
+        dw_i3c_update_irq(s);
+    } else if (!t->address && valid) {
+        ARRAY_FIELD_DP32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR_VALID, 0);
+        ARRAY_FIELD_DP32(s->regs, DEVICE_ADDR, DYNAMIC_ADDR, 0);
+        ARRAY_FIELD_DP32(s->regs, INTR_STATUS, DYN_ADDR_ASSGN, 1);
+        dw_i3c_update_irq(s);
+    }
+}
+
+static void dw_i3c_tgt_ccc_updated(DWI3C *s)
+{
+    ARRAY_FIELD_DP32(s->regs, INTR_STATUS, CCC_UPDATED, 1);
+    dw_i3c_update_irq(s);
+}
+
+static void dw_i3c_tgt_reset(DWI3C *s)
+{
+    s->tgt_in_write = false;
+    s->tgt_in_read = false;
+    s->tgt_wr_len = 0;
+    s->tgt_wr_overflow = false;
+    s->tgt_rd_len = 0;
+    s->tgt_rd_pos = 0;
+    s->tgt_rd_staged = false;
+    s->tgt_ibi_len = 0;
+}
+
+/* Hands a finished private write to software: RX queue words and a response. */
+static void dw_i3c_tgt_finish_write(DWI3C *s)
+{
+    uint32_t len = s->tgt_wr_len;
+
+    if (!s->tgt_in_write) {
+        return;
+    }
+    s->tgt_in_write = false;
+    s->tgt_wr_len = 0;
+    if (len == 0 && !s->tgt_wr_overflow) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < len; i += 4) {
+        uint32_t word = 0;
+
+        memcpy(&word, s->tgt_wr_buf + i, MIN(4, len - i));
+        dw_i3c_push_rx(s, le32_to_cpu(word));
+    }
+    dw_i3c_resp_queue_push(s,
+                           s->tgt_wr_overflow ? DW_I3C_RESP_QUEUE_ERR_OVERFLOW :
+                                                DW_I3C_RESP_QUEUE_ERR_NONE,
+                           DW_I3C_TGT_TID_MASTER_WR, 0, len);
+    s->tgt_wr_overflow = false;
+}
+
+/* The controller finished (or stopped) a read of the staged data. */
+static void dw_i3c_tgt_finish_read(DWI3C *s)
+{
+    if (!s->tgt_in_read) {
+        return;
+    }
+    s->tgt_in_read = false;
+    if (s->tgt_rd_staged) {
+        uint32_t sent = s->tgt_rd_pos;
+
+        s->tgt_rd_staged = false;
+        s->tgt_rd_pos = 0;
+        dw_i3c_resp_queue_push(s, DW_I3C_RESP_QUEUE_ERR_NONE,
+                               s->tgt_rd_tid, 0, sent);
+    }
+}
+
+static int dw_i3c_tgt_send(I3CTarget *t, const uint8_t *data,
+                           uint32_t num_to_send, uint32_t *num_sent)
+{
+    DWI3C *s = DW_I3C_TARGET(t)->owner;
+
+    for (uint32_t i = 0; i < num_to_send; i++) {
+        if (s->tgt_wr_len < DW_I3C_TGT_BUF_SIZE) {
+            s->tgt_wr_buf[s->tgt_wr_len++] = data[i];
+        } else {
+            s->tgt_wr_overflow = true;
+        }
+    }
+    *num_sent = num_to_send;
+    return 0;
+}
+
+static uint32_t dw_i3c_tgt_recv(I3CTarget *t, uint8_t *data,
+                                uint32_t num_to_read)
+{
+    DWI3C *s = DW_I3C_TARGET(t)->owner;
+    uint32_t n;
+
+    if (!s->tgt_rd_staged) {
+        return 0;
+    }
+    n = MIN(num_to_read, s->tgt_rd_len - s->tgt_rd_pos);
+    memcpy(data, s->tgt_rd_buf + s->tgt_rd_pos, n);
+    s->tgt_rd_pos += n;
+    return n;
+}
+
+static int dw_i3c_tgt_event(I3CTarget *t, enum I3CEvent event)
+{
+    DWI3C *s = DW_I3C_TARGET(t)->owner;
+
+    switch (event) {
+    case I3C_START_SEND:
+        dw_i3c_tgt_finish_read(s);
+        dw_i3c_tgt_finish_write(s);
+        s->tgt_in_write = true;
+        s->tgt_wr_len = 0;
+        break;
+    case I3C_START_RECV:
+        /* A repeated START after a write ends the write. */
+        dw_i3c_tgt_finish_write(s);
+        s->tgt_in_read = true;
+        s->tgt_rd_pos = 0;
+        break;
+    case I3C_STOP:
+        dw_i3c_tgt_finish_write(s);
+        dw_i3c_tgt_finish_read(s);
+        dw_i3c_tgt_check_address(s);
+        break;
+    case I3C_NACK:
+        break;
+    }
+    return 0;
+}
+
+static void dw_i3c_tgt_events_enable(DWI3C *s, uint8_t events, bool enable)
+{
+    /* ENEC/DISEC bits: 0 = interrupts, 1 = controller role, 3 = hot-join. */
+    uint32_t mask = (events & 0x0b);
+
+    if (enable) {
+        s->regs[R_SLV_EVENT_CTRL] |= mask;
+    } else {
+        s->regs[R_SLV_EVENT_CTRL] &= ~mask;
+    }
+}
+
+static int dw_i3c_tgt_handle_ccc_write(I3CTarget *t, const uint8_t *data,
+                                       uint32_t num_to_send,
+                                       uint32_t *num_sent)
+{
+    DWI3C *s = DW_I3C_TARGET(t)->owner;
+
+    switch (t->curr_ccc) {
+    case I3C_CCC_ENEC:
+    case I3C_CCCD_ENEC:
+    case I3C_CCC_DISEC:
+    case I3C_CCCD_DISEC:
+        if (*num_sent < num_to_send) {
+            dw_i3c_tgt_events_enable(s, data[*num_sent],
+                                     t->curr_ccc == I3C_CCC_ENEC ||
+                                     t->curr_ccc == I3C_CCCD_ENEC);
+            (*num_sent)++;
+        }
+        break;
+    case I3C_CCC_SETMWL:
+    case I3C_CCCD_SETMWL:
+    case I3C_CCC_SETMRL:
+    case I3C_CCCD_SETMRL:
+        /* Two bytes, MSB first. */
+        if (*num_sent + 2 <= num_to_send) {
+            uint16_t len = (data[*num_sent] << 8) | data[*num_sent + 1];
+            bool mwl = t->curr_ccc == I3C_CCC_SETMWL ||
+                       t->curr_ccc == I3C_CCCD_SETMWL;
+
+            if (mwl) {
+                ARRAY_FIELD_DP32(s->regs, SLV_MAX_LEN, MWL, len);
+                ARRAY_FIELD_DP32(s->regs, SLV_EVENT_CTRL, MWL_UPDATED, 1);
+            } else {
+                ARRAY_FIELD_DP32(s->regs, SLV_MAX_LEN, MRL, len);
+                ARRAY_FIELD_DP32(s->regs, SLV_EVENT_CTRL, MRL_UPDATED, 1);
+            }
+            *num_sent += 2;
+        }
+        break;
+    default:
+        break;
+    }
+    dw_i3c_tgt_ccc_updated(s);
+    return 0;
+}
+
+static int dw_i3c_tgt_handle_ccc_read(I3CTarget *t, uint8_t *data,
+                                      uint32_t num_to_read,
+                                      uint32_t *num_read)
+{
+    DWI3C *s = DW_I3C_TARGET(t)->owner;
+
+    switch (t->curr_ccc) {
+    case I3C_CCC_ENTDAA:
+    case I3C_CCCD_GETPID:
+    case I3C_CCCD_GETBCR:
+    case I3C_CCCD_GETDCR:
+        /* Answered at the class level. */
+        return 0;
+    case I3C_CCCD_GETMWL:
+    case I3C_CCCD_GETMRL:
+        if (num_to_read >= 2) {
+            uint16_t len = t->curr_ccc == I3C_CCCD_GETMWL ?
+                           ARRAY_FIELD_EX32(s->regs, SLV_MAX_LEN, MWL) :
+                           ARRAY_FIELD_EX32(s->regs, SLV_MAX_LEN, MRL);
+
+            data[0] = len >> 8;
+            data[1] = len & 0xff;
+            *num_read = 2;
+            return 0;
+        }
+        return -1;
+    default:
+        return -1;
+    }
+}
+
+static bool dw_i3c_tgt_match(I3CTarget *candidate, uint8_t address,
+                             bool is_read, bool broadcast, bool in_entdaa)
+{
+    DWI3C *s = DW_I3C_TARGET(candidate)->owner;
+    uint8_t own = candidate->address ? candidate->address :
+                                       candidate->static_address;
+
+    if (!dw_i3c_tgt_active(s)) {
+        return false;
+    }
+    if (in_entdaa) {
+        return address == I3C_BROADCAST && candidate->address == 0;
+    }
+    if (broadcast) {
+        return true;
+    }
+    if (own == 0 || own != address) {
+        return false;
+    }
+    /* A read that follows a write ends the write, before the read starts. */
+    if (is_read) {
+        dw_i3c_tgt_finish_write(s);
+    }
+    /* A read with nothing staged is NACKed, as the hardware does. */
+    if (is_read && !s->tgt_rd_staged) {
+        return false;
+    }
+    return true;
+}
+
+static void dw_i3c_tgt_class_init(ObjectClass *klass, const void *data)
+{
+    I3CTargetClass *tc = I3C_TARGET_CLASS(klass);
+
+    tc->send = dw_i3c_tgt_send;
+    tc->recv = dw_i3c_tgt_recv;
+    tc->event = dw_i3c_tgt_event;
+    tc->handle_ccc_read = dw_i3c_tgt_handle_ccc_read;
+    tc->handle_ccc_write = dw_i3c_tgt_handle_ccc_write;
+    tc->target_match = dw_i3c_tgt_match;
+}
+
+/* Takes the bytes of a SLAVE_DATA_CMD out of the TX queue. */
+static void dw_i3c_tgt_data_cmd(DWI3C *s, uint32_t val)
+{
+    uint32_t len = MIN(extract32(val, 16, 16), DW_I3C_TGT_BUF_SIZE);
+    uint8_t tid = extract32(val, 3, 4);
+    uint8_t *buf = tid == DW_I3C_TGT_TID_IBI ? s->tgt_ibi_buf : s->tgt_rd_buf;
+
+    for (uint32_t i = 0; i < len; i += 4) {
+        uint32_t word = cpu_to_le32(dw_i3c_pop_tx(s));
+
+        memcpy(buf + i, &word, MIN(4, len - i));
+    }
+    if (tid == DW_I3C_TGT_TID_IBI) {
+        s->tgt_ibi_len = len;
+        s->tgt_ibi_tid = tid;
+    } else {
+        s->tgt_rd_len = len;
+        s->tgt_rd_pos = 0;
+        s->tgt_rd_tid = tid;
+        s->tgt_rd_staged = true;
+    }
+}
+
+/* SLV_INTR_REQ.SIR: send the staged IBI to the controller. */
+static void dw_i3c_tgt_send_sir(DWI3C *s)
+{
+    I3CTarget *t = I3C_TARGET(&s->tgt);
+    uint8_t mdb = extract32(s->regs[R_DEVICE_CTRL], 16, 8);
+    int ret = -1;
+
+    if (dw_i3c_tgt_active(s) && t->address &&
+        (s->regs[R_SLV_EVENT_CTRL] & R_SLV_EVENT_CTRL_SLV_INTERRUPT_MASK)) {
+        ret = i3c_target_send_ibi(t, t->address, /*is_recv=*/true);
+        if (!ret) {
+            i3c_target_send_ibi_bytes(t, mdb);
+            for (uint32_t i = 0; i < s->tgt_ibi_len; i++) {
+                i3c_target_send_ibi_bytes(t, s->tgt_ibi_buf[i]);
+            }
+        }
+        i3c_target_ibi_finish(t, 0);
+    }
+    ARRAY_FIELD_DP32(s->regs, SLV_INTR_REQ, IBI_STS, ret ? 3 : 0);
+    dw_i3c_resp_queue_push(s, ret ? DW_I3C_RESP_QUEUE_ERR_ABORTED :
+                                    DW_I3C_RESP_QUEUE_ERR_NONE,
+                           DW_I3C_TGT_TID_IBI, 0, s->tgt_ibi_len);
+    s->tgt_ibi_len = 0;
+}
+
+static void dw_i3c_tgt_send_hj(DWI3C *s)
+{
+    I3CTarget *t = I3C_TARGET(&s->tgt);
+
+    if (dw_i3c_tgt_active(s) && !t->address) {
+        if (!i3c_target_send_ibi(t, I3C_HJ_ADDR, /*is_recv=*/false)) {
+            /* The controller then runs ENTDAA. */
+        }
+        i3c_target_ibi_finish(t, 0);
+    }
+}
+
+bool dw_i3c_attach_target_bus(DWI3C *s, I3CBus *bus, Error **errp)
+{
+    if (s->tgt_attached) {
+        error_setg(errp, "target role is already attached");
+        return false;
+    }
+    /* Only a core that has an external controller holds the target object. */
+    object_initialize_child(OBJECT(s), "target", &s->tgt, TYPE_DW_I3C_TARGET);
+    s->tgt.owner = s;
+    if (!qdev_realize(DEVICE(&s->tgt), BUS(bus), errp)) {
+        return false;
+    }
+    s->tgt_attached = true;
+    dw_i3c_tgt_sync(s);
+    return true;
+}
+
+static const TypeInfo dw_i3c_tgt_info = {
+    .name = TYPE_DW_I3C_TARGET,
+    .parent = TYPE_I3C_TARGET,
+    .instance_size = sizeof(DWI3CTarget),
+    .class_init = dw_i3c_tgt_class_init,
+};
+
+static void dw_i3c_tgt_register_types(void)
+{
+    type_register_static(&dw_i3c_tgt_info);
+}
+
+type_init(dw_i3c_tgt_register_types)
 
 static void dw_i3c_short_transfer(DWI3C *s, DWI3CTransferCmd cmd,
                                   DWI3CShortArg arg)
@@ -1681,6 +2106,14 @@ static void dw_i3c_cmd_queue_port_w(DWI3C *s, uint32_t val)
 {
     uint8_t cmd_attr = FIELD_EX32(val, COMMAND_QUEUE_PORT, CMD_ATTR);
 
+    /* In the target role, the command stages the data of a read or an IBI. */
+    if (dw_i3c_is_target_mode(s)) {
+        if (cmd_attr == DW_I3C_CMD_ATTR_TRANSFER_CMD) {
+            dw_i3c_tgt_data_cmd(s, val);
+        }
+        return;
+    }
+
     switch (cmd_attr) {
     /* If a command is received we can start executing it. */
     case DW_I3C_CMD_ATTR_TRANSFER_CMD:
@@ -1722,7 +2155,6 @@ static void dw_i3c_write(void *opaque, hwaddr offset, uint64_t value,
     case R_CCC_DEVICE_STATUS:
     case R_DEVICE_ADDR_TABLE_POINTER:
     case R_VENDOR_SPECIFIC_REG_POINTER:
-    case R_SLV_CHAR_CTRL:
     case R_SLV_MAX_LEN:
     case R_MAX_READ_TURNAROUND:
     case R_I3C_VER_ID:
@@ -1735,6 +2167,26 @@ static void dw_i3c_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case R_DEVICE_CTRL:
         dw_i3c_ctrl_w(s, val32);
+        break;
+    case R_DEVICE_ADDR:
+    case R_SLV_CHAR_CTRL:
+    case R_SLV_PID_VALUE:
+    case R_SLV_MIPI_PID_VALUE:
+        s->regs[addr] = val32;
+        dw_i3c_tgt_sync(s);
+        break;
+    case R_SLV_EVENT_CTRL:
+        /* The MRL and MWL updated bits are write-1-to-clear. */
+        s->regs[addr] &= ~(val32 & (R_SLV_EVENT_CTRL_MRL_UPDATED_MASK |
+                                    R_SLV_EVENT_CTRL_MWL_UPDATED_MASK));
+        if ((uint32_t)value & R_SLV_EVENT_CTRL_HOT_JOIN_INTERRUPT_MASK) {
+            dw_i3c_tgt_send_hj(s);
+        }
+        break;
+    case R_SLV_INTR_REQ:
+        if (val32 & R_SLV_INTR_REQ_SIR_MASK) {
+            dw_i3c_tgt_send_sir(s);
+        }
         break;
     case R_RX_TX_DATA_PORT:
         dw_i3c_push_tx(s, val32);
@@ -1801,6 +2253,7 @@ static void dw_i3c_reset_enter(Object *obj, ResetType type)
                      s->cfg.cmd_resp_queue_capacity_words);
     ARRAY_FIELD_DP32(s->regs, DATA_BUFFER_STATUS_LEVEL, TX_BUF_EMPTY_LOC,
                      s->cfg.tx_rx_queue_capacity_words);
+    dw_i3c_tgt_sync(s);
 }
 
 static void dw_i3c_realize(DeviceState *dev, Error **errp)

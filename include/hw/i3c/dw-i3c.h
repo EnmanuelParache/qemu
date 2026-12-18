@@ -163,6 +163,20 @@ typedef struct DWI3CIBIData {
     bool ibi_nacked;
 } DWI3CIBIData;
 
+/*
+ * The target personality of the controller: the core sits on a second I3C bus
+ * as an I3CTarget when software selects the target role.
+ */
+#define TYPE_DW_I3C_TARGET "dw.i3c-target"
+OBJECT_DECLARE_SIMPLE_TYPE(DWI3CTarget, DW_I3C_TARGET)
+
+struct DWI3CTarget {
+    I3CTarget parent_obj;
+    DWI3C *owner;
+};
+
+#define DW_I3C_TGT_BUF_SIZE 256
+
 struct DWI3C {
     SysBusDevice parent_obj;
 
@@ -191,7 +205,32 @@ struct DWI3C {
         uint16_t dev_char_table_depth;
     } cfg;
     uint32_t regs[DW_I3C_NR_REGS];
+
+    /* Target mode. */
+    DWI3CTarget tgt;
+    bool tgt_attached;
+    bool tgt_in_write;
+    bool tgt_in_read;
+    uint8_t tgt_wr_buf[DW_I3C_TGT_BUF_SIZE];
+    uint32_t tgt_wr_len;
+    bool tgt_wr_overflow;
+    /* Read data staged by a SLAVE_DATA_CMD, served on the next private read. */
+    uint8_t tgt_rd_buf[DW_I3C_TGT_BUF_SIZE];
+    uint32_t tgt_rd_len;
+    uint32_t tgt_rd_pos;
+    bool tgt_rd_staged;
+    uint8_t tgt_rd_tid;
+    /* Payload of the IBI the next SIR request sends. */
+    uint8_t tgt_ibi_buf[DW_I3C_TGT_BUF_SIZE];
+    uint32_t tgt_ibi_len;
+    uint8_t tgt_ibi_tid;
 };
+
+/*
+ * Puts the target personality of the core on `bus`. The bus belongs to a
+ * model of the external controller, for example i3c-socket.
+ */
+bool dw_i3c_attach_target_bus(DWI3C *s, I3CBus *bus, Error **errp);
 
 /* Extern for other controllers that use DesignWare I3C. */
 extern const VMStateDescription vmstate_dw_i3c;
