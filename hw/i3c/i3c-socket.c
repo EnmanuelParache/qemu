@@ -23,6 +23,10 @@
  * ENTDAA is the immediate command with cmd = 0x07: the first data byte is
  * the dynamic address to assign, and the response holds PID, BCR and DCR.
  *
+ * Like the Caliptra socket, the device does not answer a private write unless
+ * `write-response` is set. With `assign-address`, the device runs ENTDAA by
+ * itself to give the target that dynamic address.
+ *
  * A read the target NACKs because it has nothing staged yet is retried for
  * `read-retry-ms` before the device answers with the NACK error.
  *
@@ -66,6 +70,11 @@ struct I3CSocket {
     DWI3C *target;
     I3CBus *bus;
     uint32_t read_retry_ms;
+    /* The Caliptra socket does not answer a private write. */
+    bool write_response;
+    /* Dynamic address to assign to the target, 0 for none. */
+    uint8_t assign_address;
+    QEMUTimer *daa_timer;
 
     uint8_t rx[HDR_LEN + MAX_DATA];
     uint32_t rx_len;
@@ -166,7 +175,12 @@ static bool i3c_socket_exec(I3CSocket *s, SockCmd *c, bool final_try)
     }
 
     if (rnw) {
+        /* A length of 0 reads what the target offers, as the tool does. */
         uint32_t want = MIN(extract64(c->raw, 48, 16), MAX_DATA);
+
+        if (want == 0) {
+            want = MAX_DATA;
+        }
 
         ret = i3c_start_recv(bus, c->addr);
         if (ret) {
@@ -197,11 +211,39 @@ static bool i3c_socket_exec(I3CSocket *s, SockCmd *c, bool final_try)
         i3c_end_transfer(bus);
     }
     /* The length of a write response is the number of bytes left unsent. */
-    i3c_socket_reply(s, 0, c->addr, tid, ret ? RESP_ERR_NACK : 0, NULL, 0);
+    if (s->write_response || ret) {
+        i3c_socket_reply(s, 0, c->addr, tid, ret ? RESP_ERR_NACK : 0, NULL, 0);
+    }
     return true;
 }
 
 static void i3c_socket_consume(I3CSocket *s);
+
+/*
+ * Assigns `assign-address` to the target as soon as the target answers, and
+ * again after a reset has taken the address away.
+ */
+static void i3c_socket_daa_tick(void *opaque)
+{
+    I3CSocket *s = opaque;
+    I3CTarget *t = I3C_TARGET(&s->target->tgt);
+
+    if (s->target->tgt_attached && !t->address && !s->pending) {
+        uint8_t info[I3C_ENTDAA_SIZE];
+        uint32_t got = 0;
+        int ret;
+
+        ret = i3c_start_send(s->bus, I3C_BROADCAST);
+        ret = ret ? ret : i3c_send_byte(s->bus, I3C_CCC_ENTDAA);
+        ret = ret ? ret : i3c_start_send(s->bus, I3C_BROADCAST);
+        ret = ret ? ret : i3c_recv(s->bus, info, sizeof(info), &got);
+        if (!ret) {
+            i3c_send_byte(s->bus, s->assign_address);
+        }
+        i3c_end_transfer(s->bus);
+    }
+    timer_mod(s->daa_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 50);
+}
 
 static void i3c_socket_retry(void *opaque)
 {
@@ -334,12 +376,19 @@ static void i3c_socket_realize(DeviceState *dev, Error **errp)
     s->retry_timer = timer_new_ms(QEMU_CLOCK_REALTIME, i3c_socket_retry, s);
     qemu_chr_fe_set_handlers(&s->chr, i3c_socket_can_read, i3c_socket_read,
                              NULL, NULL, s, NULL, true);
+    if (s->assign_address) {
+        s->daa_timer = timer_new_ms(QEMU_CLOCK_REALTIME, i3c_socket_daa_tick,
+                                    s);
+        timer_mod(s->daa_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 50);
+    }
 }
 
 static const Property i3c_socket_props[] = {
     DEFINE_PROP_CHR("chardev", I3CSocket, chr),
     DEFINE_PROP_LINK("target", I3CSocket, target, TYPE_DW_I3C, DWI3C *),
     DEFINE_PROP_UINT32("read-retry-ms", I3CSocket, read_retry_ms, 200),
+    DEFINE_PROP_BOOL("write-response", I3CSocket, write_response, false),
+    DEFINE_PROP_UINT8("assign-address", I3CSocket, assign_address, 0),
 };
 
 static void i3c_socket_class_init(ObjectClass *klass, const void *data)
