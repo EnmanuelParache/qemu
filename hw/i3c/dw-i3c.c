@@ -1319,12 +1319,13 @@ static void dw_i3c_tgt_finish_read(DWI3C *s)
     }
     s->tgt_in_read = false;
     if (s->tgt_rd_staged) {
-        uint32_t sent = s->tgt_rd_pos;
+        /* The response length is the data the controller did not read. */
+        uint32_t left = s->tgt_rd_len - s->tgt_rd_pos;
 
         s->tgt_rd_staged = false;
         s->tgt_rd_pos = 0;
         dw_i3c_resp_queue_push(s, DW_I3C_RESP_QUEUE_ERR_NONE,
-                               s->tgt_rd_tid, 0, sent);
+                               s->tgt_rd_tid, 0, left);
     }
 }
 
