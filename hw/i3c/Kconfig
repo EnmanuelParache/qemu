@@ -18,3 +18,8 @@ config I3C_SOCKET
     bool
     select I3C
     default y if DW_I3C
+
+config I3C_PROXY_TARGET
+    bool
+    select I3C
+    default y if DW_I3C
