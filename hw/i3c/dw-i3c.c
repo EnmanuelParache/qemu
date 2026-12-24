@@ -567,8 +567,12 @@ static uint8_t dw_i3c_target_addr(DWI3C *s, uint16_t offset)
         return FIELD_EX32(s->regs[dev_index], DEVICE_ADDR_TABLE_LOC1,
                           DEV_STATIC_ADDR);
     }
+    /*
+     * Bit 23 of the field is the odd parity of the address, which Linux sets;
+     * the bus model works with the 7-bit address.
+     */
     return FIELD_EX32(s->regs[dev_index], DEVICE_ADDR_TABLE_LOC1,
-                      DEV_DYNAMIC_ADDR);
+                      DEV_DYNAMIC_ADDR) & 0x7f;
 }
 
 static int dw_i3c_addr_table_index_from_addr(DWI3C *s, uint8_t addr)
